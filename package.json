@@ -1,12 +1,17 @@
 {
   "name": "dsh-token-gist",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Cumulative token usage tracker with GitHub gist backup. Totals live in their own file, so deleting a conversation never loses them.",
   "icon": "./icon.svg",
   "type": "module",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./pricing": "./pricing.js",
+    "./sync": "./sync.js",
+    "./export": "./export.js",
+    "./badge": "./badge.js",
+    "./backfill": "./backfill.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
@@ -14,6 +19,11 @@
   "files": [
     "index.js",
     "client.js",
+    "pricing.js",
+    "sync.js",
+    "export.js",
+    "badge.js",
+    "backfill.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

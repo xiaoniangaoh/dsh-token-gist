@@ -16,11 +16,20 @@ import os from 'node:os'
 
 import Schema from '@deepseek-ai/schemastery'
 
+import { parsePrices, priceFor, estimateCost, cacheSavings, modelKey } from './pricing.js'
+import {
+  buildPayload, resolveConflict, fetchGist, pushGist, pushWebDAV, pushS3,
+  withRetry, recordHistory,
+} from './sync.js'
+import { collectHistory, defaultRoots } from './backfill.js'
+import { exportJSON, exportCSV } from './export.js'
+import { badgeMarkdown, renderBadge, compactNumber } from './badge.js'
+
 const PACKAGE = 'dsh-token-gist'
 const ROW_ID = 'dsh-token-gist'
 const REMOTE_SERVICE = 'dshTokenGist'
 const REMOTE_NAMESPACE = 'tokenGist'
-const STATE_VERSION = 1
+const STATE_VERSION = 2
 
 export const Config = Schema.object({
   gistToken: Schema.string()
@@ -40,17 +49,92 @@ export const Config = Schema.object({
   description: Schema.string()
     .default('DSH token usage total')
     .description('Gist description.'),
+  prices: Schema.string()
+    .default(JSON.stringify({
+      'our-free-model/kilo-auto/free': { inputUsdPerM: 0, outputUsdPerM: 0, cacheReadUsdPerM: 0, cacheWriteUsdPerM: 0 },
+      'default': { inputUsdPerM: 1.50, outputUsdPerM: 5.00, cacheReadUsdPerM: 0.25, cacheWriteUsdPerM: 0.50 },
+    }))
+    .description('Per-model price table (USD per 1M tokens) as JSON, keyed by "provider/model" plus a "default" key.'),
+  conflictStrategy: Schema.string()
+    .default('local-wins')
+    .description('Gist sync conflict strategy: local-wins | remote-wins | merge.'),
+  maxRetries: Schema.natural()
+    .default(3)
+    .max(10)
+    .description('Max auto-sync retry attempts on failure (0 disables retry).'),
+  cardMode: Schema.string()
+    .default('compact')
+    .description('Sidebar card display mode: compact | detailed.'),
+  backupTargets: Schema.string()
+    .default(JSON.stringify(['gist']))
+    .description('Backup targets as JSON array: gist | webdav | s3.'),
+  betaBackfill: Schema.boolean()
+    .default(false)
+    .description('Beta: enable importing historical usage from local session logs (risk of double counting).'),
+  backfillPaths: Schema.string()
+    .default(JSON.stringify([]))
+    .description('Beta: extra session-log root directories to scan, as JSON array.'),
+  showCacheSection: Schema.boolean()
+    .default(true)
+    .description('Show cache-savings panel on sidebar card.'),
+  showTrendSection: Schema.boolean()
+    .default(true)
+    .description('Show trend chart panel on sidebar card.'),
+  webdavUrl: Schema.string()
+    .default('')
+    .description('WebDAV target base URL, e.g. https://dav.example.com/dsh.'),
+  webdavUsername: Schema.string()
+    .default('')
+    .description('WebDAV username.'),
+  webdavPassword: Schema.string()
+    .default('')
+    .description('WebDAV password or app password.'),
+  s3Endpoint: Schema.string()
+    .default('')
+    .description('S3-compatible endpoint, e.g. https://s3.us-east-1.amazonaws.com.'),
+  s3Region: Schema.string()
+    .default('us-east-1')
+    .description('S3 region.'),
+  s3Bucket: Schema.string()
+    .default('')
+    .description('S3 bucket name.'),
+  s3AccessKeyId: Schema.string()
+    .default('')
+    .description('S3 access key id.'),
+  s3SecretAccessKey: Schema.string()
+    .default('')
+    .description('S3 secret access key.'),
+  s3Prefix: Schema.string()
+    .default('')
+    .description('S3 key prefix (optional).'),
 })
 
 const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const STATE_DIR = process.env.DSH_TOKEN_GIST_DIR || path.join(dshHome, 'dsh-token-gist')
 const STATE_FILE = path.join(STATE_DIR, 'state.json')
+const BACKUP_DIR = path.join(STATE_DIR, 'backups')
 
 const emptyBuckets = () => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 })
 
 function num(value) {
   const n = Number(value)
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+}
+
+/** Parse a config value that may be a JSON array or a comma-separated string. */
+function parseStringList(value, fallback) {
+  if (value === undefined || value === null || value === '') return [...fallback]
+  if (Array.isArray(value)) return value.filter(Boolean)
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      if (Array.isArray(parsed)) return parsed.filter(Boolean)
+    } catch {
+      // fall through to comma splitting
+    }
+    return value.split(',').map((s) => s.trim()).filter(Boolean)
+  }
+  return [...fallback]
 }
 
 const bucketsOf = (usage) => ({
@@ -107,14 +191,25 @@ function loadState() {
   try {
     const raw = fs.readFileSync(STATE_FILE, 'utf8')
     const parsed = JSON.parse(raw)
-    if (
-      parsed
-      && parsed.version === STATE_VERSION
-      && parsed.totals
-      && parsed.perDay
-      && parsed.last
-    ) {
-      return parsed
+    if (parsed && parsed.totals && parsed.perDay && parsed.last) {
+      // Migrate v1 -> v2 in place.
+      if (parsed.version === 1) {
+        parsed.version = STATE_VERSION
+        parsed.perModel = {}
+        parsed.syncHistory = []
+        parsed.backfilledSeq = {}
+        parsed.currentModel = ''
+        parsed.costUsd = 0
+        atomicWrite(STATE_FILE, parsed)
+      }
+      if (parsed.version === STATE_VERSION) {
+        parsed.perModel = parsed.perModel || {}
+        parsed.syncHistory = parsed.syncHistory || []
+        parsed.backfilledSeq = parsed.backfilledSeq || {}
+        parsed.currentModel = parsed.currentModel || ''
+        parsed.costUsd = typeof parsed.costUsd === 'number' ? parsed.costUsd : 0
+        return parsed
+      }
     }
   } catch {
     // first run or unreadable state: start fresh
@@ -126,6 +221,11 @@ function loadState() {
     perDay: {},
     last: {},
     lastSync: null,
+    perModel: {},
+    syncHistory: [],
+    backfilledSeq: {},
+    currentModel: '',
+    costUsd: 0,
   }
 }
 
@@ -137,14 +237,32 @@ class Tracker {
     this.syncTimer = undefined
     this.firstSyncTimer = undefined
     this.syncing = false
+    this.retryTimer = undefined
+    this.sessionModels = new Map()
   }
 
   token() {
     return this.config.gistToken || process.env.DSH_TOKEN_GIST_TOKEN || ''
   }
 
+  /** Configured price table, parsed once per access (the user may edit it). */
+  prices() {
+    return parsePrices(this.config.prices)
+  }
+
+  /** Track the active model per session so usage can be attributed. */
+  noteModel(sessionId, provider, model) {
+    if (!model) return
+    const key = provider ? `${provider}/${model}` : model
+    this.sessionModels.set(sessionId, key)
+  }
+
+  modelFor(sessionId) {
+    return this.sessionModels.get(sessionId) || this.state.currentModel || 'unknown'
+  }
+
   /** Fold one usage event into the running totals (mirrors the token-meter fold). */
-  fold(sessionId, turn, step, usage, timeMs) {
+  fold(sessionId, turn, step, usage, timeMs, model) {
     const buckets = bucketsOf(usage)
     const last = this.state.last[sessionId]
     const previous = last && last.turn === turn && last.step === step ? last.buckets : undefined
@@ -170,6 +288,23 @@ class Tracker {
     day.cacheReadTokens += delta.cacheReadTokens
     day.cacheWriteTokens += delta.cacheWriteTokens
     this.state.perDay[key] = day
+
+    // Per-model breakdown + cost estimate (feature 1).
+    const modelKey = model || this.modelFor(sessionId)
+    const perModel = this.state.perModel[modelKey] || {
+      ...emptyBuckets(), attempts: 0,
+    }
+    perModel.inputTokens += delta.inputTokens
+    perModel.outputTokens += delta.outputTokens
+    perModel.cacheReadTokens += delta.cacheReadTokens
+    perModel.cacheWriteTokens += delta.cacheWriteTokens
+    perModel.attempts = (perModel.attempts || 0) + 1
+    this.state.perModel[modelKey] = perModel
+
+    const price = priceFor(this.prices(), modelKey)
+    const cost = estimateCost(delta, price)
+    this.state.costUsd = (this.state.costUsd || 0) + cost
+    perModel.costUsd = (perModel.costUsd || 0) + cost
 
     this.state.last[sessionId] = { turn, step, buckets, at: Date.now() }
     this.state.updatedAt = Date.now()
@@ -206,14 +341,30 @@ class Tracker {
   }
 
   summary() {
+    const s = this.state
+    const totals = { ...s.totals }
+    const price = priceFor(this.prices(), 'default')
+    const totalsCost = estimateCost(totals, price)
+    const totalsCache = cacheSavings(totals, price)
     return {
-      totals: { ...this.state.totals },
-      totalTokens: totalOf(this.state.totals),
-      perDay: { ...this.state.perDay },
-      lastSync: this.state.lastSync ? { ...this.state.lastSync } : null,
-      updatedAt: this.state.updatedAt,
+      totals,
+      totalTokens: totalOf(totals),
+      estimatedCostUsd: totalsCost,
+      cacheHitRate: totalsCache.hitRate,
+      cacheSavedUsd: totalsCache.savedUsd,
+      perDay: { ...s.perDay },
+      perModel: { ...s.perModel },
+      costUsd: s.costUsd || 0,
+      lastSync: s.lastSync ? { ...s.lastSync } : null,
+      syncHistory: s.syncHistory || [],
+      updatedAt: s.updatedAt,
       configured: Boolean(this.token()),
-      gistId: (this.state.lastSync && this.state.lastSync.gistId) || this.config.gistId || '',
+      gistId: (s.lastSync && s.lastSync.gistId) || this.config.gistId || '',
+      betaBackfill: Boolean(s.betaBackfill || this.config.betaBackfill),
+      cardMode: this.config.cardMode === 'detailed' ? 'detailed' : 'compact',
+      showCacheSection: this.config.showCacheSection !== false,
+      showTrendSection: this.config.showTrendSection !== false,
+      backupTargets: parseStringList(this.config.backupTargets, ['gist']),
     }
   }
 
@@ -223,6 +374,7 @@ class Tracker {
     const lines = [
       `Token 总用量：${fmt(s.totalTokens)}`,
       `  输入 ${fmt(s.totals.inputTokens)} · 输出 ${fmt(s.totals.outputTokens)} · 缓存读 ${fmt(s.totals.cacheReadTokens)} · 缓存写 ${fmt(s.totals.cacheWriteTokens)}`,
+      `  估算费用：$${s.estimatedCostUsd.toFixed(4)} · 缓存节约 $${s.cacheSavedUsd.toFixed(4)}`,
     ]
     const days = Object.keys(s.perDay).sort()
     const today = days[days.length - 1]
@@ -234,7 +386,79 @@ class Tracker {
       lines.push('最近 gist 同步：尚未同步')
     }
     if (!s.configured) lines.push('（未配置 gist token —— 请在插件配置里设置 gistToken，或设置环境变量 DSH_TOKEN_GIST_TOKEN）')
+    if (s.syncHistory && s.syncHistory.length > 0) {
+      const last = s.syncHistory[0]
+      if (last && last.error) lines.push(`最近重试告警：${last.error}`)
+    }
     return lines.join('\n')
+  }
+
+  /** Remote helper: full export data in JSON/CSV. */
+  exportData(format = 'json') {
+    if (format === 'csv') {
+      return { format: 'csv', data: exportCSV(this.state, this.config), mime: 'text/csv; charset=utf-8' }
+    }
+    return { format: 'json', data: exportJSON(this.state, this.config), mime: 'application/json' }
+  }
+
+  /** Remote helper: shareable badge + markdown. */
+  badge() {
+    const s = this.summary()
+    const value = s.costUsd > 0 ? `${compactNumber(s.totalTokens)} · $${s.costUsd.toFixed(2)}` : compactNumber(s.totalTokens)
+    return badgeMarkdown({ totalTokens: s.totalTokens, costUsd: s.costUsd || 0, gistUrl: s.lastSync && s.lastSync.url })
+  }
+
+  /** Remote helper: manual one-shot beta backfill from local session logs. */
+  async backfill() {
+    const enabled = Boolean(this.config.betaBackfill || this.state.betaBackfill)
+    if (!enabled) return { ok: false, error: 'betaBackfill 未启用（在插件配置里打开 betaBackfill，或通过 /token-usage backfill on 临时开启）' }
+    const roots = defaultRoots((this.config.backfillPaths || '').split(/\s*,\s*/).filter(Boolean))
+    const existing = this.state.backfilledSeq || {}
+    const { results, filesScanned, filesSkipped } = collectHistory(roots, existing)
+    let imported = 0
+    const importedModels = {}
+    const price = priceFor(this.prices(), 'default')
+    for (const result of results) {
+      const lastSeq = Number(existing[result.sessionId]) || 0
+      for (const record of result.records) {
+        try {
+          const buckets = bucketsOf(record.usage)
+          const model = record.model || this.modelFor(result.sessionId)
+          const perModel = this.state.perModel[model] || { ...emptyBuckets(), attempts: 0 }
+          perModel.inputTokens += buckets.inputTokens
+          perModel.outputTokens += buckets.outputTokens
+          perModel.cacheReadTokens += buckets.cacheReadTokens
+          perModel.cacheWriteTokens += buckets.cacheWriteTokens
+          perModel.attempts = (perModel.attempts || 0) + 1
+          const p = priceFor(this.prices(), model)
+          perModel.costUsd = (perModel.costUsd || 0) + estimateCost(buckets, p)
+          this.state.perModel[model] = perModel
+          const t = this.state.totals
+          t.inputTokens += buckets.inputTokens
+          t.outputTokens += buckets.outputTokens
+          t.cacheReadTokens += buckets.cacheReadTokens
+          t.cacheWriteTokens += buckets.cacheWriteTokens
+          this.state.costUsd = (this.state.costUsd || 0) + estimateCost(buckets, p)
+          this.state.currentModel = model
+          imported += 1
+          importedModels[model] = (importedModels[model] || 0) + 1
+        } catch {
+          // skip unparseable record, never fail the whole backfill
+        }
+      }
+      existing[result.sessionId] = Math.max(lastSeq, result.maxSeq || lastSeq)
+    }
+    this.state.backfilledSeq = existing
+    this.state.updatedAt = Date.now()
+    this.schedulePersist()
+    return {
+      ok: true,
+      imported,
+      filesScanned,
+      filesSkipped,
+      models: importedModels,
+      note: '按 sessionId + seq 去重，可重复执行不重复计数',
+    }
   }
 
   async syncNow() {
@@ -246,40 +470,68 @@ class Tracker {
       this.persist()
       const filename = this.config.gistFilename || 'dsh-token-usage.json'
       const gistId = (this.state.lastSync && this.state.lastSync.gistId) || this.config.gistId || ''
-      const payload = {
-        updatedAt: new Date(this.state.updatedAt).toISOString(),
-        totals: this.state.totals,
-        totalTokens: totalOf(this.state.totals),
-        perDay: this.state.perDay,
-        generatedBy: PACKAGE,
+      const payload = buildPayload(this.state)
+
+      const results = []
+      const targets = parseStringList(this.config.backupTargets, ['gist'])
+      const maxRetries = Math.max(0, Number(this.config.maxRetries) || 0)
+      const conflictStrategy = this.config.conflictStrategy || 'local-wins'
+
+      // ── gist target ──
+      if (targets.includes('gist') || targets.length === 0 || targets.includes('*')) {
+        const targetResult = await withRetry(async () => {
+          const remote = gistId ? await fetchGist(token, gistId, filename) : null
+          const { payload: resolved, conflict, winner } = resolveConflict(conflictStrategy, payload, remote)
+          const pushed = await pushGist(token, gistId, filename, this.config.description || 'DSH token usage total', resolved)
+          return { target: 'gist', gistId: pushed.gistId, url: pushed.url, conflict, winner, payload: resolved }
+        }, maxRetries, 'gist')
+        recordHistory(this.state, { ...targetResult, ok: true })
+        results.push(targetResult)
       }
-      const headers = {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': PACKAGE,
-        'Content-Type': 'application/json',
+
+      // ── additional backup targets ──
+      if (targets.includes('webdav') || targets.includes('*')) {
+        const targetResult = await withRetry(async () => {
+          const pushed = await pushWebDAV(this.config.webdavUrl, this.config.webdavUsername, this.config.webdavPassword, filename, payload)
+          return { target: 'webdav', ...pushed, conflict: false, winner: 'local', payload }
+        }, maxRetries, 'webdav')
+        recordHistory(this.state, { ...targetResult, ok: true })
+        results.push(targetResult)
       }
-      const method = gistId ? 'PATCH' : 'POST'
-      const url = gistId ? `https://api.github.com/gists/${gistId}` : 'https://api.github.com/gists'
-      const body = {
-        description: this.config.description || 'DSH token usage total',
-        public: false,
-        files: { [filename]: { content: JSON.stringify(payload, null, 2) } },
+      if (targets.includes('s3') || targets.includes('*')) {
+        const targetResult = await withRetry(async () => {
+          const pushed = await pushS3({
+            endpoint: this.config.s3Endpoint,
+            region: this.config.s3Region,
+            bucket: this.config.s3Bucket,
+            accessKeyId: this.config.s3AccessKeyId,
+            secretAccessKey: this.config.s3SecretAccessKey,
+            prefix: this.config.s3Prefix,
+          }, filename, payload)
+          return { target: 's3', ...pushed, conflict: false, winner: 'local', payload }
+        }, maxRetries, 's3')
+        recordHistory(this.state, { ...targetResult, ok: true })
+        results.push(targetResult)
       }
-      const res = await fetch(url, { method, headers, body: JSON.stringify(body) })
-      if (!res.ok) {
-        const text = await res.text().catch(() => '')
-        throw new Error(`gist API ${res.status}: ${text.slice(0, 300)}`)
+
+      const gistCreated = results.find((r) => r.target === 'gist' && r.gistId)
+      const anyConflict = results.some((r) => r.conflict)
+      const ok = results.length > 0
+      this.state.lastSync = {
+        at: Date.now(),
+        ok,
+        error: null,
+        gistId: gistCreated ? gistCreated.gistId : (this.config.gistId || ''),
+        results,
+        conflict: anyConflict,
+        strategy: conflictStrategy,
       }
-      const data = await res.json()
-      const newGistId = (data && data.id) || gistId
-      this.state.lastSync = { at: Date.now(), ok: true, error: null, gistId: newGistId, url: (data && data.html_url) || '' }
       this.persist()
-      return { ok: true, gistId: newGistId, url: (data && data.html_url) || '', at: this.state.lastSync.at }
+      return { ok: true, results, conflict: anyConflict, at: this.state.lastSync.at }
     } catch (error) {
       const message = error && error.message ? error.message : String(error)
-      this.state.lastSync = { at: Date.now(), ok: false, error: message, gistId: (this.state.lastSync && this.state.lastSync.gistId) || this.config.gistId || '' }
+      recordHistory(this.state, { ok: false, error: message, gistId: this.config.gistId || '' })
+      this.state.lastSync = { at: Date.now(), ok: false, error: message, gistId: this.config.gistId || '' }
       this.persist()
       throw error
     } finally {
@@ -362,8 +614,17 @@ const SUMMARY_DESCRIPTOR = descriptor('summary', [], 'Summary', parseSummary)
 const SYNC_DESCRIPTOR = descriptor('syncNow', [], 'SyncResult', parseSyncResult)
 const CONFIG_DESCRIPTOR = descriptor('config', [], 'ConfigView', parseConfigView)
 const SET_CONFIG_DESCRIPTOR = descriptor('setConfig', [jsonParameter('patch', 'ConfigPatch', parseConfigPatch)], 'ConfigView', parseConfigView)
+const EXPORT_DESCRIPTOR = descriptor('exportData', [jsonParameter('format', 'ExportFormat', (v) => String(v || 'json'))], 'ExportResult', (v) => assertObject(v, 'tokenGist/exportData'))
+const BADGE_DESCRIPTOR = descriptor('badge', [], 'Badge', (v) => assertObject(v, 'tokenGist/badge'))
+const BACKFILL_DESCRIPTOR = descriptor('backfill', [], 'BackfillResult', (v) => assertObject(v, 'tokenGist/backfill'))
 
-const CONFIG_FIELDS = ['gistToken', 'gistId', 'gistFilename', 'autoSync', 'syncIntervalMinutes', 'description']
+const CONFIG_FIELDS = [
+  'gistToken', 'gistId', 'gistFilename', 'autoSync', 'syncIntervalMinutes', 'description',
+  'prices', 'conflictStrategy', 'maxRetries', 'cardMode', 'backupTargets', 'betaBackfill',
+  'backfillPaths', 'showCacheSection', 'showTrendSection',
+  'webdavUrl', 'webdavUsername', 'webdavPassword',
+  's3Endpoint', 's3Region', 's3Bucket', 's3AccessKeyId', 's3SecretAccessKey', 's3Prefix',
+]
 
 function configView(config) {
   const view = {}
@@ -413,7 +674,20 @@ class TokenGistService {
       if (patch[key] !== undefined) next[key] = patch[key]
     }
     await this.configEditor.edit(entry, (current) => ({ ...current, ...next }))
+    Object.assign(this.tracker.config, next)
     return { ...configView({ ...this.tracker.config, ...next }), writable: true }
+  }
+
+  async exportData(format) {
+    return this.tracker.exportData(format)
+  }
+
+  async badge() {
+    return this.tracker.badge()
+  }
+
+  async backfill() {
+    return this.tracker.backfill()
   }
 }
 
@@ -433,6 +707,16 @@ export function apply(ctx, config) {
         tracker.retryStarted(session.id, event.data && event.data.turn, event.data && event.data.step)
         return
       }
+      // Track the active model so usage can be attributed per model (feature 1).
+      if (event.type === 'model/selection' && event.data) {
+        tracker.noteModel(session.id, event.data.provider, event.data.model)
+        return
+      }
+      if (event.type === 'request/header' && event.data && event.data.header && event.data.header.config) {
+        const cfg = event.data.header.config
+        if (cfg.model) tracker.noteModel(session.id, cfg.provider, cfg.model)
+        return
+      }
       const usage = usageOf(event)
       if (usage === undefined) return
       tracker.fold(session.id, event.data.turn, event.data.step, usage, event.time)
@@ -441,18 +725,45 @@ export function apply(ctx, config) {
     }
   })
 
-  // Slash command: `/token-usage` shows totals; `/token-usage sync` pushes now.
+  // Slash command: `/token-usage` shows totals; subcommands add actions.
   ctx.commands.register({
     name: 'token-usage',
-    description: '查看 DSH token 总用量与 gist 同步状态（加 "sync" 立即同步到 gist）',
+    description: '查看 DSH token 总用量与同步状态（"sync" 立即同步，"export csv|json" 导出，"badge" 生成徽章，"backfill" 回填历史数据）',
     handler: async ({ rawInput }) => {
       const arg = (rawInput || '').trim().toLowerCase()
       if (arg === 'sync' || arg === 'push') {
         try {
           const result = await tracker.syncNow()
-          return { kind: 'success', text: `已同步到 gist ${result.gistId}${result.url ? ` — ${result.url}` : ''}` }
+          const gist = (result.results || []).find((r) => r.target === 'gist')
+          const gistText = gist ? `已同步到 gist ${gist.gistId}${gist.url ? ` — ${gist.url}` : ''}` : '已同步'
+          const others = (result.results || []).filter((r) => r.target !== 'gist')
+            .map((r) => `${r.target}: ${r.url || 'ok'}`).join('，')
+          const conflictText = result.conflict ? '\n⚠ 检测到远端更新，已按配置的冲突策略处理。' : ''
+          return { kind: 'success', text: `${gistText}${others ? ` · ${others}` : ''}${conflictText}` }
         } catch (error) {
-          return { kind: 'error', text: `gist 同步失败：${error && error.message ? error.message : String(error)}` }
+          const message = error && error.message ? error.message : String(error)
+          return { kind: 'error', text: `同步失败：${message}（已自动重试 ${Math.max(0, Number(tracker.config.maxRetries) || 0)} 次）` }
+        }
+      }
+      if (arg === 'export' || arg.startsWith('export ')) {
+        const format = arg.split(/\s+/)[1] === 'csv' ? 'csv' : 'json'
+        const result = tracker.exportData(format)
+        return {
+          kind: 'success',
+          text: `已生成 ${format.toUpperCase()} 导出（${result.data.length} 字符）：\n\n${result.data.slice(0, 2000)}${result.data.length > 2000 ? '\n…（内容较长，请从插件页下载完整文件）' : ''}`,
+        }
+      }
+      if (arg === 'badge') {
+        const result = tracker.badge()
+        return { kind: 'success', text: `徽章 Markdown：\n${result.markdown}\n\n数值：${result.value}` }
+      }
+      if (arg === 'backfill' || arg.startsWith('backfill ')) {
+        try {
+          const result = await tracker.backfill()
+          if (!result.ok) return { kind: 'error', text: result.error }
+          return { kind: 'success', text: `历史数据回填完成：导入 ${result.imported} 条记录（扫描 ${result.filesScanned} 个会话文件，跳过 ${result.filesSkipped} 个）。\n${result.note}` }
+        } catch (error) {
+          return { kind: 'error', text: `回填失败：${error && error.message ? error.message : String(error)}` }
         }
       }
       return { kind: 'success', text: tracker.summaryText() }
@@ -477,7 +788,7 @@ export function apply(ctx, config) {
       face: 'host',
       schemas: [],
       model: { services: [], events: [], objects: [] },
-      invocations: [SUMMARY_DESCRIPTOR, SYNC_DESCRIPTOR, CONFIG_DESCRIPTOR, SET_CONFIG_DESCRIPTOR],
+      invocations: [SUMMARY_DESCRIPTOR, SYNC_DESCRIPTOR, CONFIG_DESCRIPTOR, SET_CONFIG_DESCRIPTOR, EXPORT_DESCRIPTOR, BADGE_DESCRIPTOR, BACKFILL_DESCRIPTOR],
     })
     remoteCtx.effect(() => () => void unregister(), `${PACKAGE}: remote`)
   })

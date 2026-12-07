@@ -45,6 +45,8 @@ window.__ModuleLoader__.load({
         'card.error': 'Error',
         'card.emptyTrend': 'No daily data yet',
         'card.emptyModels': 'No per-model data yet',
+        'card.expandDetail': 'Show details',
+        'card.collapseDetail': 'Hide details',
         'card.exportCsv': 'CSV',
         'card.exportJson': 'JSON',
         'card.exported': 'Downloaded {file}',
@@ -142,6 +144,8 @@ window.__ModuleLoader__.load({
         'card.error': '错误',
         'card.emptyTrend': '暂无按天数据',
         'card.emptyModels': '暂无按模型数据',
+        'card.expandDetail': '展开详情',
+        'card.collapseDetail': '收起详情',
         'card.exportCsv': 'CSV',
         'card.exportJson': 'JSON',
         'card.exported': '已下载 {file}',
@@ -535,6 +539,7 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState(null)
       const [badge, setBadge] = React.useState(null)
       const [actionError, setActionError] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(summary.cardMode === 'detailed')
 
       const doExport = async (format) => {
         setActionError(null)
@@ -615,35 +620,43 @@ window.__ModuleLoader__.load({
         lastSync && lastSync.conflict
           ? h('div', { style: { ...styles.meta, color: '#c90' } }, `⚠ ${t('card.conflictHint', { strategy: lastSync.strategy || 'local-wins' })}`)
           : null,
-        // ── cache panel (compact mode shows just the bar) ──
-        showCache ? h(CachePanel, { summary }) : null,
-        // ── detailed extras ──
-        detailed && showTrend ? h(TrendChart, { perDay: summary.perDay }) : null,
-        detailed ? h(ModelPanel, { perModel: summary.perModel }) : null,
-        detailed ? h(SyncHistory, { history: summary.syncHistory }) : null,
-        // ── export ──
-        h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
-          h('span', { style: styles.meta }, `${t('card.export')}:`),
-          h('button', { style: styles.button, onClick: () => void doExport('csv') }, t('card.exportCsv')),
-          h('button', { style: styles.button, onClick: () => void doExport('json') }, t('card.exportJson')),
-          h('button', { style: styles.button, onClick: () => void loadBadge() }, t('card.badge')),
-        ),
-        // ── badge preview ──
-        badge ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: styles.meta }, `${t('form.badgePreview')}: ${badge.value || ''}`),
-          h('div', { style: { lineHeight: 0 }, dangerouslySetInnerHTML: { __html: badge.svg || '' } }),
-          h('div', { style: { display: 'flex', gap: '6px' } },
-            h('button', { style: styles.button, onClick: () => void doCopy(badge.markdown || '') }, t('card.copyMarkdown')),
-            h('button', {
-              style: styles.button,
-              onClick: () => { downloadText('badge.svg', badge.svg || '', 'image/svg+xml;charset=utf-8'); setNotice(t('card.exported', { file: 'badge.svg' })) },
-            }, t('card.downloadSvg')),
+        // ── expand / collapse toggle ──
+        h('button', { style: styles.button, onClick: () => setExpanded(!expanded) },
+          expanded ? t('card.collapseDetail') : t('card.expandDetail')),
+        // ── details (only when expanded) ──
+        expanded ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '4px' } },
+          // ── cache panel ──
+          showCache ? h(CachePanel, { summary }) : null,
+          // ── trend chart ──
+          showTrend ? h(TrendChart, { perDay: summary.perDay }) : null,
+          // ── per-model breakdown ──
+          h(ModelPanel, { perModel: summary.perModel }),
+          // ── sync history ──
+          h(SyncHistory, { history: summary.syncHistory }),
+          // ── export ──
+          h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: styles.meta }, `${t('card.export')}:`),
+            h('button', { style: styles.button, onClick: () => void doExport('csv') }, t('card.exportCsv')),
+            h('button', { style: styles.button, onClick: () => void doExport('json') }, t('card.exportJson')),
+            h('button', { style: styles.button, onClick: () => void loadBadge() }, t('card.badge')),
           ),
+          // ── badge preview ──
+          badge ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+            h('div', { style: styles.meta }, `${t('form.badgePreview')}: ${badge.value || ''}`),
+            h('div', { style: { lineHeight: 0 }, dangerouslySetInnerHTML: { __html: badge.svg || '' } }),
+            h('div', { style: { display: 'flex', gap: '6px' } },
+              h('button', { style: styles.button, onClick: () => void doCopy(badge.markdown || '') }, t('card.copyMarkdown')),
+              h('button', {
+                style: styles.button,
+                onClick: () => { downloadText('badge.svg', badge.svg || '', 'image/svg+xml;charset=utf-8'); setNotice(t('card.exported', { file: 'badge.svg' })) },
+              }, t('card.downloadSvg')),
+            ),
+          ) : null,
+          // ── inline notices / errors ──
+          notice ? h('div', { style: styles.meta }, notice) : null,
+          actionError ? h('div', { style: { ...styles.meta, color: 'var(--dsw-alias-danger, #d66)' } }, actionError) : null,
+          error ? h('div', { style: { ...styles.meta, color: 'var(--dsw-alias-danger, #d66)' } }, msg(error)) : null,
         ) : null,
-        // ── inline notices / errors ──
-        notice ? h('div', { style: styles.meta }, notice) : null,
-        actionError ? h('div', { style: { ...styles.meta, color: 'var(--dsw-alias-danger, #d66)' } }, actionError) : null,
-        error ? h('div', { style: { ...styles.meta, color: 'var(--dsw-alias-danger, #d66)' } }, msg(error)) : null,
       )
     }
 

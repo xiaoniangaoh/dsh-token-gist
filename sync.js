@@ -51,8 +51,10 @@ export async function withRetry(fn, maxRetries, label, shouldRetry = () => true)
 /**
  * Compare local and remote payloads and produce the payload to upload.
  * strategy: 'local-wins' | 'remote-wins' | 'merge'.
- * `merge` sums per-day buckets and takes the max total per bucket — safe
- * because buckets are monotonic counters.
+ * `merge` takes the union of per-day and per-model buckets, keeping the
+ * larger value of every field, so two devices sharing one gist accumulate
+ * instead of overwriting each other. Fields are monotonic counters, so the
+ * max is idempotent and never double counts.
  */
 export function resolveConflict(strategy, local, remote) {
   if (!remote || typeof remote !== 'object') return { payload: local, conflict: false }

@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
         'form.showTrendSection': 'Show trend chart',
         'form.prices': 'Prices (JSON)',
         'form.pricesReset': 'Reset to default',
+        'form.invalidPrices': 'Prices must be a JSON object, e.g. {"default":{"inputUsdPerM":1.5,"outputUsdPerM":5,"cacheReadUsdPerM":0.25,"cacheWriteUsdPerM":0.5}}',
         'form.conflictStrategy': 'Conflict strategy',
         'form.conflictStrategy.local-wins': 'Local wins',
         'form.conflictStrategy.remote-wins': 'Remote wins',
@@ -184,6 +185,7 @@ window.__ModuleLoader__.load({
         'form.showTrendSection': '显示趋势图',
         'form.prices': '价格表（JSON）',
         'form.pricesReset': '恢复默认',
+        'form.invalidPrices': '价格表必须是 JSON 对象，例如 {"default":{"inputUsdPerM":1.5,"outputUsdPerM":5,"cacheReadUsdPerM":0.25,"cacheWriteUsdPerM":0.5}}',
         'form.conflictStrategy': '冲突策略',
         'form.conflictStrategy.local-wins': '本地优先',
         'form.conflictStrategy.remote-wins': '远端优先',
@@ -348,6 +350,37 @@ window.__ModuleLoader__.load({
     const msg = (error) => (error && error.message ? error.message : String(error || ''))
 
     const DEFAULT_PRICES = '{"default":{"inputUsdPerM":1.5,"outputUsdPerM":5,"cacheReadUsdPerM":0.25,"cacheWriteUsdPerM":0.5}}'
+
+    /**
+     * Render a list config value as the comma-separated text the field edits.
+     * Stored values are JSON array strings; older saves left them escaped again
+     * ('["[\"gist\"]"]'), so unwrap until an array or plain text is reached.
+     */
+    const toListText = (value, fallback = '') => {
+      let current = value
+      for (let depth = 0; depth < 8; depth += 1) {
+        if (Array.isArray(current)) {
+          return current.map((item) => String(item).trim()).filter(Boolean).join(',')
+        }
+        if (typeof current !== 'string') return fallback
+        const text = current.trim()
+        if (!text) return fallback
+        if (!(text.startsWith('[') || text.startsWith('"'))) {
+          return text.split(',').map((part) => part.trim()).filter(Boolean).join(',')
+        }
+        try {
+          current = JSON.parse(text)
+        } catch {
+          return text
+        }
+      }
+      return Array.isArray(current) ? current.join(',') : fallback
+    }
+
+    /** Comma text -> canonical JSON array string (never double-escaped). */
+    const listToConfig = (text) => JSON.stringify(
+      String(text || '').split(',').map((part) => part.trim()).filter(Boolean),
+    )
 
     /** Sorted per-day entries, most recent `limit` days (default 30). */
     function dayEntries(perDay, limit = 30) {
@@ -682,10 +715,7 @@ window.__ModuleLoader__.load({
           if (response && response.ok === true) {
             setView(response.value)
             const v = response.value
-            const backupTargets = (() => {
-              if (Array.isArray(v.backupTargets)) return v.backupTargets.join(',')
-              return v.backupTargets || 'gist'
-            })()
+            const backupTargets = toListText(v.backupTargets, 'gist')
             setForm({
               gistToken: v.gistToken || '',
               gistId: v.gistId || '',
@@ -693,7 +723,9 @@ window.__ModuleLoader__.load({
               autoSync: v.autoSync !== false,
               syncIntervalMinutes: v.syncIntervalMinutes ?? 30,
               description: v.description || '',
-              prices: v.prices || DEFAULT_PRICES,
+              prices: typeof v.prices === 'string' && v.prices.trim()
+                ? v.prices.trim()
+                : (v.prices ? JSON.stringify(v.prices) : DEFAULT_PRICES),
               conflictStrategy: v.conflictStrategy || 'local-wins',
               maxRetries: v.maxRetries ?? 3,
               cardMode: v.cardMode || 'compact',
@@ -710,7 +742,7 @@ window.__ModuleLoader__.load({
               s3SecretAccessKey: v.s3SecretAccessKey || '',
               s3Prefix: v.s3Prefix || '',
               betaBackfill: Boolean(v.betaBackfill),
-              backfillPaths: Array.isArray(v.backfillPaths) ? v.backfillPaths.join(',') : (v.backfillPaths || ''),
+              backfillPaths: toListText(v.backfillPaths, ''),
             })
           } else setStatus((response && response.error && response.error.message) || t('readFailed'))
         } catch (e) {
@@ -720,43 +752,63 @@ window.__ModuleLoader__.load({
 
       React.useEffect(() => { void load() }, [load])
 
+      /** The patch sent to the host; list fields stay canonical JSON strings. */
+      const buildPatch = () => ({
+        gistToken: form.gistToken || '',
+        gistId: form.gistId || '',
+        gistFilename: form.gistFilename || 'dsh-token-usage.json',
+        autoSync: form.autoSync,
+        syncIntervalMinutes: Math.max(1, Number(form.syncIntervalMinutes) || 30),
+        description: form.description || '',
+        prices: form.prices || DEFAULT_PRICES,
+        conflictStrategy: form.conflictStrategy || 'local-wins',
+        maxRetries: Math.max(0, Math.min(10, Number(form.maxRetries) || 0)),
+        cardMode: form.cardMode === 'detailed' ? 'detailed' : 'compact',
+        showCacheSection: form.showCacheSection !== false,
+        showTrendSection: form.showTrendSection !== false,
+        backupTargets: listToConfig(form.backupTargets),
+        webdavUrl: form.webdavUrl || '',
+        webdavUsername: form.webdavUsername || '',
+        webdavPassword: form.webdavPassword || '',
+        s3Endpoint: form.s3Endpoint || '',
+        s3Region: form.s3Region || 'us-east-1',
+        s3Bucket: form.s3Bucket || '',
+        s3AccessKeyId: form.s3AccessKeyId || '',
+        s3SecretAccessKey: form.s3SecretAccessKey || '',
+        s3Prefix: form.s3Prefix || '',
+        betaBackfill: Boolean(form.betaBackfill),
+        backfillPaths: listToConfig(form.backfillPaths),
+      })
+
+      /** Persist the form (when it can be saved) before acting on it. */
+      const persistForm = async () => {
+        if (!namespace || !form) return true
+        const prices = String(form.prices || '').trim()
+        if (prices) {
+          try {
+            const parsed = JSON.parse(prices)
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object')
+          } catch {
+            setStatus(t('form.invalidPrices'))
+            return false
+          }
+        }
+        const response = await namespace.setConfig(buildPatch())
+        if (response && response.ok === true) {
+          // Re-read so escaped legacy values settle into their canonical form.
+          void load()
+          return true
+        }
+        setStatus((response && response.error && response.error.message) || t('saveFailed'))
+        return false
+      }
+
       const save = async () => {
         if (!namespace || !form) return
         setBusy(true)
         setStatus(null)
         try {
-          const response = await namespace.setConfig({
-            gistToken: form.gistToken || '',
-            gistId: form.gistId || '',
-            gistFilename: form.gistFilename || 'dsh-token-usage.json',
-            autoSync: form.autoSync,
-            syncIntervalMinutes: Math.max(1, Number(form.syncIntervalMinutes) || 30),
-            description: form.description || '',
-            prices: form.prices || DEFAULT_PRICES,
-            conflictStrategy: form.conflictStrategy || 'local-wins',
-            maxRetries: Math.max(0, Math.min(10, Number(form.maxRetries) || 0)),
-            cardMode: form.cardMode === 'detailed' ? 'detailed' : 'compact',
-            showCacheSection: form.showCacheSection !== false,
-            showTrendSection: form.showTrendSection !== false,
-            backupTargets: JSON.stringify(
-              String(form.backupTargets || '').split(',').map((s) => s.trim()).filter(Boolean),
-            ),
-            webdavUrl: form.webdavUrl || '',
-            webdavUsername: form.webdavUsername || '',
-            webdavPassword: form.webdavPassword || '',
-            s3Endpoint: form.s3Endpoint || '',
-            s3Region: form.s3Region || 'us-east-1',
-            s3Bucket: form.s3Bucket || '',
-            s3AccessKeyId: form.s3AccessKeyId || '',
-            s3SecretAccessKey: form.s3SecretAccessKey || '',
-            s3Prefix: form.s3Prefix || '',
-            betaBackfill: Boolean(form.betaBackfill),
-            backfillPaths: JSON.stringify(
-              String(form.backfillPaths || '').split(',').map((s) => s.trim()).filter(Boolean),
-            ),
-          })
-          if (response && response.ok === true) setStatus(t('saved'))
-          else setStatus((response && response.error && response.error.message) || t('saveFailed'))
+          if (await persistForm()) setStatus(t('saved'))
         } catch (e) {
           setStatus(msg(e))
         } finally {
@@ -769,11 +821,18 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setStatus(null)
         try {
+          // Unsaved edits (a freshly pasted token, a new target list) apply first.
+          if (!(await persistForm())) return
           const response = await namespace.syncNow()
           if (response && response.ok === true) {
             const value = response.value || {}
             const gist = (value.results || []).find((r) => r.target === 'gist')
-            setStatus(gist ? t('syncedTo', { id: gist.gistId || '' }) : t('saved'))
+            if (gist && (gist.url || gist.gistId)) {
+              setStatus(`${t('syncedTo', { id: gist.gistId || '' })}${gist.url ? ` · ${gist.url}` : ''}`)
+            } else {
+              const targets = (value.results || []).map((r) => r.target).filter(Boolean)
+              setStatus(targets.length > 0 ? `${targets.join(', ')} · ${t('saved')}` : t('syncFailed'))
+            }
           } else setStatus((response && response.error && response.error.message) || t('syncFailed'))
         } catch (e) {
           setStatus(msg(e))

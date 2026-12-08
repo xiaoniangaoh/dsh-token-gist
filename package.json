@@ -1,6 +1,6 @@
 {
   "name": "dsh-token-gist",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Cumulative token usage tracker with GitHub gist backup. Totals live in their own file, so deleting a conversation never loses them.",
   "icon": "./icon.svg",
   "type": "module",

@@ -539,7 +539,13 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState(null)
       const [badge, setBadge] = React.useState(null)
       const [actionError, setActionError] = React.useState(null)
-      const [expanded, setExpanded] = React.useState(summary.cardMode === 'detailed')
+      const [expanded, setExpanded] = React.useState(false)
+      const initialised = React.useRef(false)
+      React.useEffect(() => {
+        if (!summary || initialised.current) return
+        initialised.current = true
+        setExpanded(summary.cardMode === 'detailed')
+      }, [summary])
 
       const doExport = async (format) => {
         setActionError(null)
@@ -1038,11 +1044,12 @@ window.__ModuleLoader__.load({
       )
 
       // Sidebar footer card.
-      ctx.inject(['layout'], (layoutCtx) => {
-        layoutCtx.slots.inject('sidebar.footer.action', () =>
-          layoutCtx.slots.register({ name: 'sidebar.footer.action', id: CARD_ID, order: 5, inject: face }, SummaryCard),
-        )
-      })
+      // Register directly through ctx.slots (same pattern as the built-in
+      // cordis-panel): wrapping in ctx.inject(['layout']) never fires when the
+      // 'layout' service is absent, which silently dropped the card.
+      ctx.slots.inject('sidebar.footer.action', () =>
+        ctx.slots.register({ name: 'sidebar.footer.action', id: CARD_ID, order: 5, inject: face }, SummaryCard),
+      )
     }
 
     return {

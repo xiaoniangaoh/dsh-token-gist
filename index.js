@@ -18,7 +18,7 @@ import Schema from '@deepseek-ai/schemastery'
 
 import { parsePrices, priceFor, estimateCost, cacheSavings, modelKey } from './pricing.js'
 import {
-  buildPayload, resolveConflict, fetchGist, pushGist, pushWebDAV, pushS3,
+  buildPayload, resolveConflict, mergePayloads, fetchGist, pushGist, pushWebDAV, pushS3,
   withRetry, recordHistory,
 } from './sync.js'
 import { collectHistory, defaultRoots } from './backfill.js'
@@ -30,6 +30,7 @@ const ROW_ID = 'dsh-token-gist'
 const REMOTE_SERVICE = 'dshTokenGist'
 const REMOTE_NAMESPACE = 'tokenGist'
 const STATE_VERSION = 2
+const BACKUP_TARGETS = ['gist', 'webdav', 's3']
 
 export const Config = Schema.object({
   gistToken: Schema.string()
@@ -121,20 +122,66 @@ function num(value) {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
 }
 
-/** Parse a config value that may be a JSON array or a comma-separated string. */
-function parseStringList(value, fallback) {
-  if (value === undefined || value === null || value === '') return [...fallback]
-  if (Array.isArray(value)) return value.filter(Boolean)
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value)
-      if (Array.isArray(parsed)) return parsed.filter(Boolean)
-    } catch {
-      // fall through to comma splitting
+/**
+ * Parse a config value that may be a JSON array, a comma-separated string, or a
+ * doubly-encoded JSON string left behind by older settings pages (each save used
+ * to stringify the string again). Nested encodings are unwrapped, so a value
+ * such as '["[\"gist\"]"]' still resolves to ['gist'].
+ */
+function parseStringList(value, fallback = []) {
+  const flatten = (input, out, depth) => {
+    if (input === undefined || input === null || depth > 8) return
+    if (Array.isArray(input)) {
+      for (const item of input) flatten(item, out, depth + 1)
+      return
     }
-    return value.split(',').map((s) => s.trim()).filter(Boolean)
+    if (typeof input === 'string') {
+      const text = input.trim()
+      if (!text) return
+      if (text.startsWith('[') || text.startsWith('"')) {
+        try {
+          flatten(JSON.parse(text), out, depth + 1)
+          return
+        } catch {
+          // not JSON after all: fall through to comma splitting
+        }
+      }
+      for (const part of text.split(',')) {
+        const piece = part.trim()
+        if (piece) out.push(piece)
+      }
+      return
+    }
+    out.push(String(input).trim())
   }
-  return [...fallback]
+
+  const list = []
+  flatten(value, list, 0)
+  const unique = [...new Set(list.filter(Boolean))]
+  return unique.length > 0 ? unique : [...fallback]
+}
+
+/** Canonical form for the `Schema.string()` list configs: a JSON array string. */
+function listToConfigString(value, fallback = []) {
+  return JSON.stringify(parseStringList(value, fallback))
+}
+
+/** Validate + canonicalize the `prices` JSON-string config field. */
+function normalizePricesString(value) {
+  if (value === undefined || value === null || value === '') return ''
+  if (typeof value === 'object') return JSON.stringify(value)
+  const text = String(value).trim()
+  if (!text) return ''
+  let parsed
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error('价格表不是合法 JSON，示例：{"default":{"inputUsdPerM":1.5,"outputUsdPerM":5,"cacheReadUsdPerM":0.25,"cacheWriteUsdPerM":0.5}}')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('价格表必须是 JSON 对象（key 为 "provider/model"，另可加 "default"）')
+  }
+  return JSON.stringify(parsed)
 }
 
 const bucketsOf = (usage) => ({
@@ -231,7 +278,9 @@ function loadState() {
 
 class Tracker {
   constructor(config) {
-    this.config = config || {}
+    // Copy: the profile may hand over a shared object, and setConfig mutates this.
+    this.config = { ...(config || {}) }
+    this.normalizeConfig()
     this.state = loadState()
     this.persistTimer = undefined
     this.syncTimer = undefined
@@ -239,6 +288,30 @@ class Tracker {
     this.syncing = false
     this.retryTimer = undefined
     this.sessionModels = new Map()
+    this.configPersister = undefined
+  }
+
+  /** Rewrite list fields to canonical JSON so legacy escaped values keep working. */
+  normalizeConfig() {
+    this.config.backupTargets = listToConfigString(this.config.backupTargets, ['gist'])
+    this.config.backfillPaths = listToConfigString(this.config.backfillPaths, [])
+    return this.config
+  }
+
+  /** Wired by the Remote service so a discovered gist id can be persisted. */
+  setConfigPersister(fn) {
+    this.configPersister = fn
+  }
+
+  /** Config as shown by the settings page, with state-backed fallbacks. */
+  configView() {
+    const view = {}
+    for (const key of CONFIG_FIELDS) view[key] = this.config[key]
+    view.backupTargets = listToConfigString(this.config.backupTargets, ['gist'])
+    view.backfillPaths = listToConfigString(this.config.backfillPaths, [])
+    view.gistId = String(this.config.gistId || '').trim()
+      || String((this.state.lastSync && this.state.lastSync.gistId) || '')
+    return view
   }
 
   token() {
@@ -340,6 +413,21 @@ class Tracker {
     }
   }
 
+  /**
+   * Pull shared history into the local state (multi-device pull). Merging is
+   * max-per-bucket, so adopting an older or smaller remote payload can never
+   * shrink the local totals.
+   */
+  adoptPayload(payload) {
+    if (!payload || typeof payload !== 'object') return
+    const merged = mergePayloads(buildPayload(this.state), payload)
+    this.state.totals = merged.totals
+    this.state.perDay = merged.perDay
+    this.state.perModel = merged.perModel
+    this.state.costUsd = merged.costUsd
+    this.state.updatedAt = Date.now()
+  }
+
   summary() {
     const s = this.state
     const totals = { ...s.totals }
@@ -359,7 +447,7 @@ class Tracker {
       syncHistory: s.syncHistory || [],
       updatedAt: s.updatedAt,
       configured: Boolean(this.token()),
-      gistId: (s.lastSync && s.lastSync.gistId) || this.config.gistId || '',
+      gistId: String(this.config.gistId || '').trim() || ((s.lastSync && s.lastSync.gistId) || ''),
       betaBackfill: Boolean(s.betaBackfill || this.config.betaBackfill),
       cardMode: this.config.cardMode === 'detailed' ? 'detailed' : 'compact',
       showCacheSection: this.config.showCacheSection !== false,
@@ -412,7 +500,7 @@ class Tracker {
   async backfill() {
     const enabled = Boolean(this.config.betaBackfill || this.state.betaBackfill)
     if (!enabled) return { ok: false, error: 'betaBackfill 未启用（在插件配置里打开 betaBackfill，或通过 /token-usage backfill on 临时开启）' }
-    const roots = defaultRoots((this.config.backfillPaths || '').split(/\s*,\s*/).filter(Boolean))
+    const roots = defaultRoots(parseStringList(this.config.backfillPaths, []))
     const existing = this.state.backfilledSeq || {}
     const { results, filesScanned, filesSkipped } = collectHistory(roots, existing)
     let imported = 0
@@ -469,20 +557,39 @@ class Tracker {
     try {
       this.persist()
       const filename = this.config.gistFilename || 'dsh-token-usage.json'
-      const gistId = (this.state.lastSync && this.state.lastSync.gistId) || this.config.gistId || ''
+      const configuredGistId = String(this.config.gistId || '').trim()
+      const rememberedGistId = String((this.state.lastSync && this.state.lastSync.gistId) || '').trim()
+      const gistId = configuredGistId || rememberedGistId
       const payload = buildPayload(this.state)
 
       const results = []
-      const targets = parseStringList(this.config.backupTargets, ['gist'])
+      const requestedTargets = parseStringList(this.config.backupTargets, ['gist'])
+      const targets = requestedTargets.length > 0 ? requestedTargets : ['gist']
+      const unknownTargets = targets.filter((t) => t !== '*' && !BACKUP_TARGETS.includes(t))
+      if (unknownTargets.length > 0) {
+        throw new Error(`备份目标无效：${unknownTargets.join(', ')}；可选 ${BACKUP_TARGETS.join(' / ')}（配置值 ${JSON.stringify(this.config.backupTargets)}）`)
+      }
       const maxRetries = Math.max(0, Number(this.config.maxRetries) || 0)
       const conflictStrategy = this.config.conflictStrategy || 'local-wins'
 
       // ── gist target ──
-      if (targets.includes('gist') || targets.length === 0 || targets.includes('*')) {
+      if (targets.includes('gist') || targets.includes('*')) {
         const targetResult = await withRetry(async () => {
           const remote = gistId ? await fetchGist(token, gistId, filename) : null
           const { payload: resolved, conflict, winner } = resolveConflict(conflictStrategy, payload, remote)
-          const pushed = await pushGist(token, gistId, filename, this.config.description || 'DSH token usage total', resolved)
+          // Multi-device pull: with merge/remote-wins the resolved payload is the
+          // shared history, so adopt it locally instead of only uploading it.
+          if (remote && conflictStrategy !== 'local-wins') this.adoptPayload(resolved)
+          const description = this.config.description || 'DSH token usage total'
+          let pushed
+          try {
+            pushed = await pushGist(token, gistId, filename, description, resolved)
+          } catch (error) {
+            // The remembered gist was deleted or became unreadable: start a new one
+            // instead of failing every sync from now on.
+            if (!gistId || (error && error.status !== 404)) throw error
+            pushed = await pushGist(token, '', filename, description, resolved)
+          }
           return { target: 'gist', gistId: pushed.gistId, url: pushed.url, conflict, winner, payload: resolved }
         }, maxRetries, 'gist')
         recordHistory(this.state, { ...targetResult, ok: true })
@@ -514,20 +621,35 @@ class Tracker {
         results.push(targetResult)
       }
 
+      if (results.length === 0) {
+        throw new Error(`没有启用任何备份目标（配置：${JSON.stringify(this.config.backupTargets)}）`)
+      }
+
       const gistCreated = results.find((r) => r.target === 'gist' && r.gistId)
       const anyConflict = results.some((r) => r.conflict)
-      const ok = results.length > 0
       this.state.lastSync = {
         at: Date.now(),
-        ok,
+        ok: true,
         error: null,
-        gistId: gistCreated ? gistCreated.gistId : (this.config.gistId || ''),
+        gistId: (gistCreated && gistCreated.gistId) || gistId,
+        url: (gistCreated && gistCreated.url) || ((this.state.lastSync && this.state.lastSync.url) || ''),
         results,
         conflict: anyConflict,
         strategy: conflictStrategy,
       }
+      if (gistCreated && gistCreated.gistId && !configuredGistId) {
+        // Remember a freshly created gist in the live config and the profile.
+        this.config.gistId = gistCreated.gistId
+        if (typeof this.configPersister === 'function') {
+          try {
+            await this.configPersister({ gistId: gistCreated.gistId })
+          } catch {
+            // the sync itself succeeded; a failed profile write must not fail it
+          }
+        }
+      }
       this.persist()
-      return { ok: true, results, conflict: anyConflict, at: this.state.lastSync.at }
+      return { ok: true, results, conflict: anyConflict, at: this.state.lastSync.at, gistId: this.state.lastSync.gistId }
     } catch (error) {
       const message = error && error.message ? error.message : String(error)
       recordHistory(this.state, { ok: false, error: message, gistId: this.config.gistId || '' })
@@ -540,20 +662,36 @@ class Tracker {
   }
 
   start() {
-    if (this.config.autoSync !== false && this.token()) {
-      const mins = Math.max(1, Number(this.config.syncIntervalMinutes) || 30)
-      this.syncTimer = setInterval(() => {
-        void this.syncNow().catch(() => {})
-      }, mins * 60 * 1000)
+    this.restartAutoSync()
+  }
+
+  /** (Re)arm auto-sync from the current config; safe to call after a config edit. */
+  restartAutoSync() {
+    this.clearSyncTimers()
+    if (this.config.autoSync === false || !this.token()) return
+    const mins = Math.max(1, Math.min(1440, Number(this.config.syncIntervalMinutes) || 30))
+    this.syncTimer = setInterval(() => {
+      void this.syncNow().catch(() => {})
+    }, mins * 60 * 1000)
+    if (this.syncTimer && typeof this.syncTimer.unref === 'function') this.syncTimer.unref()
+    const lastAt = Number(this.state.lastSync && this.state.lastSync.at) || 0
+    if (Date.now() - lastAt > 5 * 60 * 1000) {
       this.firstSyncTimer = setTimeout(() => {
         void this.syncNow().catch(() => {})
       }, 15000)
+      if (this.firstSyncTimer && typeof this.firstSyncTimer.unref === 'function') this.firstSyncTimer.unref()
     }
   }
 
-  stop() {
+  clearSyncTimers() {
     if (this.syncTimer) clearInterval(this.syncTimer)
     if (this.firstSyncTimer) clearTimeout(this.firstSyncTimer)
+    this.syncTimer = undefined
+    this.firstSyncTimer = undefined
+  }
+
+  stop() {
+    this.clearSyncTimers()
     if (this.persistTimer) {
       clearTimeout(this.persistTimer)
       this.persistTimer = undefined
@@ -626,13 +764,6 @@ const CONFIG_FIELDS = [
   's3Endpoint', 's3Region', 's3Bucket', 's3AccessKeyId', 's3SecretAccessKey', 's3Prefix',
 ]
 
-function configView(config) {
-  const view = {}
-  for (const key of CONFIG_FIELDS) view[key] = config[key]
-  view.writable = true
-  return view
-}
-
 /** The Remote receiver, one instance per plugin activation. */
 class TokenGistService {
   constructor(tracker) {
@@ -642,6 +773,7 @@ class TokenGistService {
 
   attachConfigEditor(configEditor) {
     this.configEditor = configEditor
+    this.tracker.setConfigPersister((patch) => this.setConfig(patch))
   }
 
   entry() {
@@ -663,7 +795,7 @@ class TokenGistService {
   }
 
   async config() {
-    return { ...configView(this.tracker.config), writable: this.entry() !== undefined }
+    return { ...this.tracker.configView(), writable: this.entry() !== undefined }
   }
 
   async setConfig(patch) {
@@ -673,9 +805,31 @@ class TokenGistService {
     for (const key of CONFIG_FIELDS) {
       if (patch[key] !== undefined) next[key] = patch[key]
     }
+    // Canonicalize every field whose schema is a string but whose meaning is a
+    // list / JSON object, so repeated saves cannot re-escape the stored value.
+    if ('backupTargets' in next) next.backupTargets = listToConfigString(next.backupTargets, ['gist'])
+    if ('backfillPaths' in next) next.backfillPaths = listToConfigString(next.backfillPaths, [])
+    if ('prices' in next) next.prices = normalizePricesString(next.prices)
+    if ('gistId' in next) next.gistId = String(next.gistId || '').trim()
+    if ('gistFilename' in next) next.gistFilename = String(next.gistFilename || '').trim() || 'dsh-token-usage.json'
+    if ('autoSync' in next) next.autoSync = next.autoSync !== false && next.autoSync !== 'false'
+    if ('syncIntervalMinutes' in next) next.syncIntervalMinutes = Math.max(1, Math.min(1440, Number(next.syncIntervalMinutes) || 30))
+    if ('maxRetries' in next) next.maxRetries = Math.max(0, Math.min(10, Number(next.maxRetries) || 0))
+    if ('cardMode' in next) next.cardMode = next.cardMode === 'detailed' ? 'detailed' : 'compact'
+    if ('conflictStrategy' in next) {
+      const strategy = String(next.conflictStrategy || '')
+      next.conflictStrategy = ['local-wins', 'remote-wins', 'merge'].includes(strategy) ? strategy : 'local-wins'
+    }
+    if ('betaBackfill' in next) next.betaBackfill = Boolean(next.betaBackfill)
+    if ('showCacheSection' in next) next.showCacheSection = next.showCacheSection !== false
+    if ('showTrendSection' in next) next.showTrendSection = next.showTrendSection !== false
+
     await this.configEditor.edit(entry, (current) => ({ ...current, ...next }))
     Object.assign(this.tracker.config, next)
-    return { ...configView({ ...this.tracker.config, ...next }), writable: true }
+    this.tracker.normalizeConfig()
+    // Interval / toggle edits must take effect without restarting the app.
+    this.tracker.restartAutoSync()
+    return { ...this.tracker.configView(), writable: true }
   }
 
   async exportData(format) {

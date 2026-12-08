@@ -11,6 +11,7 @@ A DeepSeek Harness (DSH) plugin that keeps a **cumulative token usage total** an
 - **Trend chart** — per-day token trend rendered as pure SVG on the sidebar card (no chart library).
 - **Gist backup** — the total (plus per-day and per-model breakdowns) is pushed to a private GitHub gist. Auto-sync on an interval and one-click manual sync.
 - **Sync reliability** — conflict strategies (`local-wins` / `remote-wins` / `merge`), exponential-backoff retries (`maxRetries`), sync history UI, and optional extra targets: WebDAV (PUT + Basic auth) and S3-compatible storage (minimal SigV4).
+- **Multi-device pull** — with `merge` or `remote-wins` the plugin adopts the gist history back into the local state, so several machines sharing one gist all show the union of their usage instead of overwriting each other.
 - **Sidebar card** — compact / detailed mode with per-section toggles.
 - **Data export** — CSV or JSON via `/token-usage export` and a download button on the card.
 - **Badge / card sharing** — shields-style SVG badge plus Markdown snippet for READMEs.
@@ -39,7 +40,7 @@ Configure in **Settings → Plugins** (the plugin's own page), or edit `cordis.p
 | `syncIntervalMinutes` | `30` | Auto-sync interval (1–1440). |
 | `description` | `DSH token usage total` | Gist description. |
 | `prices` | `{"default":{...}}` | Per-model prices as JSON, keyed by `"provider/model"` plus a `"default"` key (USD per 1M tokens: `inputUsdPerM`, `outputUsdPerM`, `cacheReadUsdPerM`, `cacheWriteUsdPerM`). |
-| `conflictStrategy` | `local-wins` | Sync conflict resolution: `local-wins`, `remote-wins`, or `merge` (sums per-day counters). |
+| `conflictStrategy` | `local-wins` | Sync conflict resolution: `local-wins` (local state overwrites the gist), `remote-wins` (take the newer side; falls back to local when local is newer), or `merge` (union per-day and per-model buckets by max, so devices never overwrite each other; the merged history is also adopted locally). Use `local-wins` if the gist must be a mirror of this machine only. |
 | `maxRetries` | `3` | Max auto-sync retry attempts on failure (0 disables retry). |
 | `cardMode` | `compact` | Sidebar card mode: `compact` or `detailed`. |
 | `showCacheSection` | `true` | Show the cache-savings panel on the card. |

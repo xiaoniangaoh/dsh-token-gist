@@ -12,6 +12,14 @@ const PACKAGE = 'dsh-token-gist'
 
 const MAX_HISTORY = 30
 
+/** Every network call is bounded so a hung request can never wedge the sync flag. */
+const FETCH_TIMEOUT_MS = 30000
+
+/** A timeout that reports itself as a network error instead of an abort message. */
+function fetchSignal() {
+  return AbortSignal.timeout(FETCH_TIMEOUT_MS)
+}
+
 /** Exponential backoff delays in ms for retries: 2s, 4s, 8s… capped at 5min. */
 export function backoffDelayMs(attempt, baseMs = 2000, capMs = 300000) {
   const n = Math.max(0, attempt - 1)
@@ -54,14 +62,8 @@ export function resolveConflict(strategy, local, remote) {
     return { payload: remote, conflict: true, winner: 'remote' }
   }
   if (strategy === 'merge') {
-    const merged = {
-      ...local,
-      totals: mergeBuckets(local.totals, remote.totals),
-      perDay: mergePerDay(local.perDay, remote.perDay),
-      updatedAt: new Date(Math.max(localTime, remoteTime, Date.now())).toISOString(),
-    }
     const conflict = remoteTime > localTime
-    return { payload: merged, conflict }
+    return { payload: mergePayloads(local, remote), conflict }
   }
   // local-wins (default): keep local, but flag when remote is newer.
   return { payload: local, conflict: remoteTime > localTime, winner: 'local' }
@@ -87,6 +89,45 @@ function mergePerDay(a, b) {
     }
   }
   return out
+}
+
+const PER_MODEL_KEYS = [...BUCKET_KEYS, 'attempts', 'costUsd']
+
+function mergePerModel(a, b) {
+  const out = {}
+  const keys = new Set([...Object.keys(a || {}), ...Object.keys(b || {})])
+  for (const key of keys) {
+    const left = (a && a[key]) || {}
+    const right = (b && b[key]) || {}
+    const merged = { ...left }
+    for (const field of PER_MODEL_KEYS) {
+      merged[field] = Math.max(Number(left[field]) || 0, Number(right[field]) || 0)
+    }
+    out[key] = merged
+  }
+  return out
+}
+
+/**
+ * Union two payloads for multi-device sync. Per-day buckets are monotonic
+ * counters, so a per-field max keeps every device's usage visible without
+ * double counting. Used both for the merged upload and to pull the shared
+ * history back into the local state.
+ */
+export function mergePayloads(local, remote) {
+  if (!remote || typeof remote !== 'object') return local
+  const localTime = Date.parse(local.updatedAt || '') || 0
+  const remoteTime = Date.parse(remote.updatedAt || '') || 0
+  const totals = mergeBuckets(local.totals, remote.totals)
+  return {
+    ...local,
+    totals,
+    totalTokens: BUCKET_KEYS.reduce((sum, k) => sum + (Number(totals[k]) || 0), 0),
+    perDay: mergePerDay(local.perDay, remote.perDay),
+    perModel: mergePerModel(local.perModel, remote.perModel),
+    costUsd: Math.max(Number(local.costUsd) || 0, Number(remote.costUsd) || 0),
+    updatedAt: new Date(Math.max(localTime, remoteTime, Date.now())).toISOString(),
+  }
 }
 
 // ── payload ─────────────────────────────────────────────────────────────────
@@ -117,6 +158,7 @@ export async function fetchGist(token, gistId, filename) {
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': PACKAGE,
     },
+    signal: fetchSignal(),
   })
   if (res.status === 404) return null
   if (!res.ok) {
@@ -148,7 +190,7 @@ export async function pushGist(token, gistId, filename, description, payload) {
     public: false,
     files: { [filename]: { content: JSON.stringify(payload, null, 2) } },
   }
-  const res = await fetch(url, { method, headers, body: JSON.stringify(body) })
+  const res = await fetch(url, { method, headers, body: JSON.stringify(body), signal: fetchSignal() })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
     const err = new Error(`gist API ${res.status}: ${text.slice(0, 300)}`)
@@ -176,6 +218,7 @@ export async function pushWebDAV(url, username, password, filename, payload) {
     method: 'PUT',
     headers,
     body: JSON.stringify(payload, null, 2),
+    signal: fetchSignal(),
   })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
@@ -232,6 +275,7 @@ export async function pushS3(cfg, filename, payload) {
       'User-Agent': PACKAGE,
     },
     body,
+    signal: fetchSignal(),
   })
   if (!res.ok) {
     const text = await res.text().catch(() => '')
